@@ -12,3 +12,12 @@ config XMAS_POLL_INTERVAL_MS
 	  How often the sleepy end device wakes up and polls its parent
 	  for pending commands. A higher value lowers power consumption
 	  but increases the reaction delay.
+
+config XMAS_BATTERY_MEASURE_INTERVAL_MIN
+	int "Battery measurement interval (minutes)"
+	default 60
+	range 1 1440
+	help
+	  How often the battery voltage is measured and updated in the
+	  Power Configuration cluster. Measurements are skipped while the
+	  lights are on, because the load lowers the voltage.

@@ -11,11 +11,18 @@
  */
 
 #include <zephyr/dt-bindings/gpio/nordic-nrf-gpio.h>
+#include <zephyr/dt-bindings/adc/adc.h>
+#include <zephyr/dt-bindings/adc/nrf-saadc.h>
 
 / {
 	chosen {
 		zephyr,code-partition = &slot0_partition;
 		ncs,zigbee-timer = &timer2;
+	};
+
+	/* Battery measurement: internal SAADC channel on VDD. */
+	zephyr,user {
+		io-channels = <&adc 0>;
 	};
 
 	lights {
@@ -46,6 +53,26 @@
 
 &timer2 {
 	status = "okay";
+};
+
+/*
+ * VDD measured against the internal 0.6 V reference with 1/6 gain
+ * (full scale 3.6 V). With 2x AA the on-board LDO is in dropout,
+ * so VDD follows the battery voltage closely.
+ */
+&adc {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	status = "okay";
+
+	channel@0 {
+		reg = <0>;
+		zephyr,gain = "ADC_GAIN_1_6";
+		zephyr,reference = "ADC_REF_INTERNAL";
+		zephyr,acquisition-time = <ADC_ACQ_TIME_DEFAULT>;
+		zephyr,input-positive = <NRF_SAADC_VDD>;
+		zephyr,resolution = <12>;
+	};
 };
 
 /* Keep the IMU powered off permanently - otherwise it drains the battery. */

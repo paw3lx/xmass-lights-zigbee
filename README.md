@@ -3,7 +3,7 @@
 Battery powered Christmas lights (2×AA) controlled from Home Assistant over Zigbee, with over-the-air (OTA) firmware updates.
 
 - **Board:** Seeed XIAO nRF52840 Sense
-- **Firmware:** nRF Connect SDK + Zigbee R23 add-on, Sleepy End Device, On/Off cluster, Zigbee OTA via MCUboot
+- **Firmware:** nRF Connect SDK + Zigbee R23 add-on, Sleepy End Device, On/Off cluster, battery reporting, Zigbee OTA via MCUboot
 - **Home Assistant:** Zigbee2MQTT
 
 **➡️ Step-by-step flashing guide: [FLASHING.md](FLASHING.md)**
@@ -60,6 +60,18 @@ Optional: D1 / P0.03 ──[button]── GND   (hold at power-up = factory rese
 | Lights on | depends on the LEDs, typically 20–50 mA |
 
 On standby alone, a pair of AA cells lasts years. In practice, battery life is determined by how long the lights are on.
+
+### Battery monitoring
+
+The battery level is shown in Home Assistant as two sensors: **battery** (%) and **voltage** (V).
+
+- **No extra wiring.** The nRF52840 measures its own supply voltage (VDD) with the internal ADC. With 2×AA the XIAO's LDO is in dropout, so VDD follows the battery voltage closely.
+- **Once per hour, only while the lights are off.** The LED load pulls the voltage down, so a measurement with the lights on would read low. If the lights are on, the measurement is retried every 10 minutes.
+- **Percentage** comes from a 2×AA alkaline discharge curve: 3.0 V = 100 %, 2.0 V = 0 %. Alkaline cells sit around 2.6–2.8 V for most of their life and then drop quickly, so the percentage is approximate. The low-battery warning is reliable.
+- **NiMH rechargeables** (2.4–2.6 V for most of their life) would show misleading percentages. Adjust `battery_curve` in `src/main.c` if you use them.
+- **First value** appears about 5 seconds after joining the network.
+
+> After updating a device that was paired with an older firmware, click **Reconfigure** on the device in Zigbee2MQTT, so it sets up reporting for the new battery attributes.
 
 ## Memory layout
 
@@ -218,6 +230,8 @@ Hold the button on **D1** (to GND) while inserting the batteries or resetting th
 | Setting | Where | Default |
 |---|---|---|
 | Parent poll interval (delay vs. power) | `prj.conf`: `CONFIG_XMAS_POLL_INTERVAL_MS` | 1000 ms |
+| Battery measurement interval | `prj.conf`: `CONFIG_XMAS_BATTERY_MEASURE_INTERVAL_MIN` | 60 min |
+| Battery discharge curve | `src/main.c`: `battery_curve` | 2×AA alkaline |
 | Lights pin | `boards/...overlay`: `lights_out` | D3 / P0.29 |
 | Reset button pin | `boards/...overlay`: `reset_btn` | D1 / P0.03 |
 | Model name in Zigbee2MQTT | `src/main.c`: `XMAS_MODEL_ID` (also in the converter) | XmasLights |
@@ -231,7 +245,6 @@ Hold the button on **D1** (to GND) while inserting the batteries or resetting th
 
 ## Ideas
 
-- **Battery level in Home Assistant:** Power Configuration cluster with VDD measurement.
 - **Dimming:** PWM on D3 with the Level Control cluster. Only for lights without their own mode controller.
 
 ## License

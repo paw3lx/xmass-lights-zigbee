@@ -3,11 +3,13 @@
  * Board: Seeed XIAO nRF52840 Sense, nRF Connect SDK + Zigbee R23 add-on.
  *
  * The On/Off cluster (server) drives pin D3 (P0.29) -> BC547B -> lights.
+ * The Power Configuration cluster reports the battery voltage and level.
  * Firmware updates are delivered over Zigbee OTA (Zigbee2MQTT).
  */
 
 #include <zephyr/kernel.h>
 #include <zephyr/device.h>
+#include <zephyr/drivers/adc.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/sys/reboot.h>
 #include <zephyr/dfu/mcuboot.h>
@@ -44,7 +46,17 @@ static const struct gpio_dt_spec reset_btn = GPIO_DT_SPEC_GET(DT_ALIAS(reset_btn
 static const struct gpio_dt_spec led_green = GPIO_DT_SPEC_GET(DT_ALIAS(led1), gpios);
 static const struct gpio_dt_spec led_red = GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios);
 
+/* Internal SAADC channel measuring the supply voltage (VDD = battery voltage). */
+static const struct adc_dt_spec vdd_adc = ADC_DT_SPEC_GET_BY_IDX(DT_PATH(zephyr_user), 0);
+
 /* ---------- Cluster attributes ---------- */
+
+struct battery_attrs {
+	zb_uint8_t voltage;       /* units of 100 mV */
+	zb_uint8_t size;          /* ZCL battery size enum */
+	zb_uint8_t quantity;
+	zb_uint8_t percentage;    /* units of 0.5 % (200 = 100 %) */
+};
 
 struct xmas_ctx {
 	zb_zcl_basic_attrs_ext_t basic_attr;
@@ -52,6 +64,7 @@ struct xmas_ctx {
 	zb_zcl_groups_attrs_t groups_attr;
 	zb_zcl_scenes_attrs_t scenes_attr;
 	zb_zcl_on_off_attrs_t on_off_attr;
+	struct battery_attrs battery_attr;
 };
 
 static struct xmas_ctx dev_ctx;
@@ -80,15 +93,100 @@ ZB_ZCL_DECLARE_SCENES_ATTRIB_LIST(scenes_attr_list,
 ZB_ZCL_DECLARE_ON_OFF_ATTRIB_LIST(on_off_attr_list,
 				  &dev_ctx.on_off_attr.on_off);
 
-/* Standard HA "On/Off Output" device (0x0002). */
-ZB_HA_DECLARE_ON_OFF_OUTPUT_CLUSTER_LIST(xmas_clusters,
-					 on_off_attr_list,
-					 basic_attr_list,
-					 identify_attr_list,
-					 groups_attr_list,
-					 scenes_attr_list);
+/*
+ * Power Configuration (battery) attributes. Declared by hand, because the
+ * ZBOSS helper macros do not mark BatteryVoltage as reportable.
+ */
+ZB_ZCL_START_DECLARE_ATTRIB_LIST_CLUSTER_REVISION(power_config_attr_list, ZB_ZCL_POWER_CONFIG)
+	{
+		ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID,
+		ZB_ZCL_ATTR_TYPE_U8,
+		ZB_ZCL_ATTR_ACCESS_READ_ONLY | ZB_ZCL_ATTR_ACCESS_REPORTING,
+		(ZB_ZCL_NON_MANUFACTURER_SPECIFIC),
+		(void *)&dev_ctx.battery_attr.voltage
+	},
+	{
+		ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_PERCENTAGE_REMAINING_ID,
+		ZB_ZCL_ATTR_TYPE_U8,
+		ZB_ZCL_ATTR_ACCESS_READ_ONLY | ZB_ZCL_ATTR_ACCESS_REPORTING,
+		(ZB_ZCL_NON_MANUFACTURER_SPECIFIC),
+		(void *)&dev_ctx.battery_attr.percentage
+	},
+	{
+		ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_SIZE_ID,
+		ZB_ZCL_ATTR_TYPE_8BIT_ENUM,
+		ZB_ZCL_ATTR_ACCESS_READ_ONLY,
+		(ZB_ZCL_NON_MANUFACTURER_SPECIFIC),
+		(void *)&dev_ctx.battery_attr.size
+	},
+	{
+		ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_QUANTITY_ID,
+		ZB_ZCL_ATTR_TYPE_U8,
+		ZB_ZCL_ATTR_ACCESS_READ_ONLY,
+		(ZB_ZCL_NON_MANUFACTURER_SPECIFIC),
+		(void *)&dev_ctx.battery_attr.quantity
+	},
+ZB_ZCL_FINISH_DECLARE_ATTRIB_LIST;
 
-ZB_HA_DECLARE_ON_OFF_OUTPUT_EP(xmas_ep, XMAS_ENDPOINT, xmas_clusters);
+/* On/Off Output device (0x0002) clusters + Power Configuration. */
+#define XMAS_IN_CLUSTER_NUM        6
+#define XMAS_OUT_CLUSTER_NUM       0
+#define XMAS_REPORT_ATTR_COUNT     (ZB_ZCL_ON_OFF_REPORT_ATTR_COUNT + 2)
+
+static zb_zcl_cluster_desc_t xmas_clusters[] = {
+	ZB_ZCL_CLUSTER_DESC(ZB_ZCL_CLUSTER_ID_IDENTIFY,
+			    ZB_ZCL_ARRAY_SIZE(identify_attr_list, zb_zcl_attr_t),
+			    identify_attr_list, ZB_ZCL_CLUSTER_SERVER_ROLE,
+			    ZB_ZCL_MANUF_CODE_INVALID),
+	ZB_ZCL_CLUSTER_DESC(ZB_ZCL_CLUSTER_ID_BASIC,
+			    ZB_ZCL_ARRAY_SIZE(basic_attr_list, zb_zcl_attr_t),
+			    basic_attr_list, ZB_ZCL_CLUSTER_SERVER_ROLE,
+			    ZB_ZCL_MANUF_CODE_INVALID),
+	ZB_ZCL_CLUSTER_DESC(ZB_ZCL_CLUSTER_ID_ON_OFF,
+			    ZB_ZCL_ARRAY_SIZE(on_off_attr_list, zb_zcl_attr_t),
+			    on_off_attr_list, ZB_ZCL_CLUSTER_SERVER_ROLE,
+			    ZB_ZCL_MANUF_CODE_INVALID),
+	ZB_ZCL_CLUSTER_DESC(ZB_ZCL_CLUSTER_ID_GROUPS,
+			    ZB_ZCL_ARRAY_SIZE(groups_attr_list, zb_zcl_attr_t),
+			    groups_attr_list, ZB_ZCL_CLUSTER_SERVER_ROLE,
+			    ZB_ZCL_MANUF_CODE_INVALID),
+	ZB_ZCL_CLUSTER_DESC(ZB_ZCL_CLUSTER_ID_SCENES,
+			    ZB_ZCL_ARRAY_SIZE(scenes_attr_list, zb_zcl_attr_t),
+			    scenes_attr_list, ZB_ZCL_CLUSTER_SERVER_ROLE,
+			    ZB_ZCL_MANUF_CODE_INVALID),
+	ZB_ZCL_CLUSTER_DESC(ZB_ZCL_CLUSTER_ID_POWER_CONFIG,
+			    ZB_ZCL_ARRAY_SIZE(power_config_attr_list, zb_zcl_attr_t),
+			    power_config_attr_list, ZB_ZCL_CLUSTER_SERVER_ROLE,
+			    ZB_ZCL_MANUF_CODE_INVALID),
+};
+
+ZB_DECLARE_SIMPLE_DESC(XMAS_IN_CLUSTER_NUM, XMAS_OUT_CLUSTER_NUM);
+ZB_AF_SIMPLE_DESC_TYPE(XMAS_IN_CLUSTER_NUM, XMAS_OUT_CLUSTER_NUM) simple_desc_xmas_ep = {
+	XMAS_ENDPOINT,
+	ZB_AF_HA_PROFILE_ID,
+	ZB_HA_ON_OFF_OUTPUT_DEVICE_ID,
+	ZB_HA_DEVICE_VER_ON_OFF_OUTPUT,
+	0,
+	XMAS_IN_CLUSTER_NUM,
+	XMAS_OUT_CLUSTER_NUM,
+	{
+		ZB_ZCL_CLUSTER_ID_BASIC,
+		ZB_ZCL_CLUSTER_ID_IDENTIFY,
+		ZB_ZCL_CLUSTER_ID_ON_OFF,
+		ZB_ZCL_CLUSTER_ID_SCENES,
+		ZB_ZCL_CLUSTER_ID_GROUPS,
+		ZB_ZCL_CLUSTER_ID_POWER_CONFIG,
+	}
+};
+
+ZBOSS_DEVICE_DECLARE_REPORTING_CTX(reporting_info_xmas_ep, XMAS_REPORT_ATTR_COUNT);
+
+ZB_AF_DECLARE_ENDPOINT_DESC(xmas_ep, XMAS_ENDPOINT, ZB_AF_HA_PROFILE_ID, 0, NULL,
+			    ZB_ZCL_ARRAY_SIZE(xmas_clusters, zb_zcl_cluster_desc_t),
+			    xmas_clusters,
+			    (zb_af_simple_desc_1_1_t *)&simple_desc_xmas_ep,
+			    XMAS_REPORT_ATTR_COUNT, reporting_info_xmas_ep,
+			    0, NULL);
 
 /* The OTA endpoint is provided by the Zigbee FOTA library. */
 extern zb_af_endpoint_desc_t zigbee_fota_client_ep;
@@ -123,9 +221,122 @@ static K_WORK_DEFINE(blink_failed_work, blink_failed_work_fn);
 
 /* ---------- Lights ---------- */
 
+static bool lights_on;
+
 static void lights_set(zb_bool_t on)
 {
-	gpio_pin_set_dt(&lights, on ? 1 : 0);
+	lights_on = (on == ZB_TRUE);
+	gpio_pin_set_dt(&lights, lights_on ? 1 : 0);
+}
+
+/* ---------- Battery ---------- */
+
+#define BATTERY_MEASURE_INTERVAL_MS   (CONFIG_XMAS_BATTERY_MEASURE_INTERVAL_MIN * 60U * 1000U)
+#define BATTERY_RETRY_INTERVAL_MS     (10U * 60U * 1000U)
+#define BATTERY_FIRST_MEASURE_MS      (5U * 1000U)
+
+/*
+ * 2x AA alkaline discharge curve (pack voltage in mV -> % remaining),
+ * measured with no load. Linear interpolation between the points.
+ */
+static const struct {
+	uint16_t mv;
+	uint8_t percent;
+} battery_curve[] = {
+	{ 3000, 100 },
+	{ 2900,  90 },
+	{ 2800,  75 },
+	{ 2700,  60 },
+	{ 2600,  45 },
+	{ 2500,  30 },
+	{ 2400,  20 },
+	{ 2200,  10 },
+	{ 2000,   0 },
+};
+
+static uint8_t battery_percent(int32_t mv)
+{
+	if (mv >= battery_curve[0].mv) {
+		return battery_curve[0].percent;
+	}
+
+	for (size_t i = 1; i < ARRAY_SIZE(battery_curve); i++) {
+		if (mv >= battery_curve[i].mv) {
+			int32_t mv_hi = battery_curve[i - 1].mv;
+			int32_t mv_lo = battery_curve[i].mv;
+			int32_t p_hi = battery_curve[i - 1].percent;
+			int32_t p_lo = battery_curve[i].percent;
+
+			return (uint8_t)(p_lo + (mv - mv_lo) * (p_hi - p_lo) / (mv_hi - mv_lo));
+		}
+	}
+
+	return 0;
+}
+
+static int battery_read_mv(int32_t *mv)
+{
+	int16_t sample;
+	int32_t sum = 0;
+	struct adc_sequence sequence = {
+		.buffer = &sample,
+		.buffer_size = sizeof(sample),
+	};
+	int err;
+
+	adc_sequence_init_dt(&vdd_adc, &sequence);
+
+	/* Average a few samples to reduce noise. */
+	for (int i = 0; i < 4; i++) {
+		err = adc_read_dt(&vdd_adc, &sequence);
+		if (err) {
+			return err;
+		}
+		sum += MAX(sample, 0);
+	}
+
+	*mv = sum / 4;
+	return adc_raw_to_millivolts_dt(&vdd_adc, mv);
+}
+
+/* Runs in the ZBOSS thread (scheduled with ZB_SCHEDULE_APP_ALARM). */
+static void battery_measure_cb(zb_uint8_t param)
+{
+	int32_t mv;
+
+	ARG_UNUSED(param);
+
+	/* The lights load the batteries and pull the voltage down - measure only when off. */
+	if (lights_on) {
+		ZB_SCHEDULE_APP_ALARM(battery_measure_cb, 0,
+				      ZB_MILLISECONDS_TO_BEACON_INTERVAL(BATTERY_RETRY_INTERVAL_MS));
+		return;
+	}
+
+	if (battery_read_mv(&mv) == 0) {
+		dev_ctx.battery_attr.voltage = (zb_uint8_t)CLAMP((mv + 50) / 100, 0, 255);
+		dev_ctx.battery_attr.percentage = battery_percent(mv) * 2;
+
+		ZB_ZCL_SET_ATTRIBUTE(XMAS_ENDPOINT, ZB_ZCL_CLUSTER_ID_POWER_CONFIG,
+				     ZB_ZCL_CLUSTER_SERVER_ROLE,
+				     ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID,
+				     &dev_ctx.battery_attr.voltage, ZB_FALSE);
+		ZB_ZCL_SET_ATTRIBUTE(XMAS_ENDPOINT, ZB_ZCL_CLUSTER_ID_POWER_CONFIG,
+				     ZB_ZCL_CLUSTER_SERVER_ROLE,
+				     ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_PERCENTAGE_REMAINING_ID,
+				     &dev_ctx.battery_attr.percentage, ZB_FALSE);
+	}
+
+	ZB_SCHEDULE_APP_ALARM(battery_measure_cb, 0,
+			      ZB_MILLISECONDS_TO_BEACON_INTERVAL(BATTERY_MEASURE_INTERVAL_MS));
+}
+
+static void battery_start_measurements(void)
+{
+	/* Restart the cycle so repeated join signals do not stack up alarms. */
+	(void)ZB_SCHEDULE_APP_ALARM_CANCEL(battery_measure_cb, ZB_ALARM_ANY_PARAM);
+	ZB_SCHEDULE_APP_ALARM(battery_measure_cb, 0,
+			      ZB_MILLISECONDS_TO_BEACON_INTERVAL(BATTERY_FIRST_MEASURE_MS));
 }
 
 static void clusters_attr_init(void)
@@ -147,6 +358,11 @@ static void clusters_attr_init(void)
 			      ZB_ZCL_STRING_CONST_SIZE(CONFIG_MCUBOOT_IMGTOOL_SIGN_VERSION));
 
 	dev_ctx.identify_attr.identify_time = ZB_ZCL_IDENTIFY_IDENTIFY_TIME_DEFAULT_VALUE;
+
+	dev_ctx.battery_attr.size = ZB_ZCL_POWER_CONFIG_BATTERY_SIZE_AA;
+	dev_ctx.battery_attr.quantity = 2;
+	dev_ctx.battery_attr.voltage = 0;
+	dev_ctx.battery_attr.percentage = 0xFF; /* unknown until the first measurement */
 
 	/* Lights are off after inserting the batteries. */
 	dev_ctx.on_off_attr.on_off = (zb_bool_t)ZB_ZCL_ON_OFF_IS_OFF;
@@ -237,6 +453,7 @@ void zboss_signal_handler(zb_cb_param_t param)
 		if (status == RET_OK && ZB_JOINED()) {
 			/* How often to poll the parent for commands (reaction delay). */
 			zb_zdo_pim_set_long_poll_interval(CONFIG_XMAS_POLL_INTERVAL_MS);
+			battery_start_measurements();
 			k_work_submit(&blink_joined_work);
 		} else if (status != RET_OK) {
 			k_work_submit(&blink_failed_work);
@@ -263,11 +480,19 @@ static void gpio_init(void)
 	gpio_pin_configure_dt(&reset_btn, GPIO_INPUT);
 }
 
+static void adc_init(void)
+{
+	if (adc_is_ready_dt(&vdd_adc)) {
+		(void)adc_channel_setup_dt(&vdd_adc);
+	}
+}
+
 int main(void)
 {
 	bool factory_reset;
 
 	gpio_init();
+	adc_init();
 
 	/* Button D1 held while inserting the batteries = erase network data. */
 	k_msleep(50);

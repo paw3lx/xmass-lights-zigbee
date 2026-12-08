@@ -110,7 +110,7 @@ The XIAO restarts and starts looking for a Zigbee network. You can now disconnec
    | 2 red blinks | join failed, retries automatically |
    | 5 red blinks at power-up | factory reset (button on D1 held) |
 
-5. The device shows up in Zigbee2MQTT as **DIY XmasLights** and in Home Assistant as an on/off entity.
+5. The device shows up in Zigbee2MQTT as **DIY XmasLights** and in Home Assistant as an on/off entity with battery and voltage sensors.
 
 ## 7. Move to batteries
 
