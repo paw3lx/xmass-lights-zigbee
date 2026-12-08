@@ -6,6 +6,8 @@ Battery powered Christmas lights (2×AA) controlled from Home Assistant over Zig
 - **Firmware:** nRF Connect SDK + Zigbee R23 add-on, Sleepy End Device, On/Off cluster, Zigbee OTA via MCUboot
 - **Home Assistant:** Zigbee2MQTT
 
+**➡️ Step-by-step flashing guide: [FLASHING.md](FLASHING.md)**
+
 > **Status:** not yet built or tested on hardware. The project is based on the official Nordic samples (Light switch and Light bulb from the Zigbee R23 add-on v2.0) and the Zephyr XIAO BLE board definition.
 
 ---
