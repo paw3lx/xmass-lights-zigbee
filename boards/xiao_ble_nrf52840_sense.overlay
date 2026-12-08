@@ -1,0 +1,115 @@
+/*
+ * XIAO nRF52840 Sense - battery powered Zigbee Christmas lights with OTA
+ *
+ * Memory layout (the UF2 bootloader and SoftDevice are erased):
+ *   0x00000  MCUboot                 64 KB
+ *   0x10000  application (slot 0)   916 KB
+ *   0xF5000  storage                  8 KB
+ *   0xF7000  ZBOSS NVRAM             32 KB  (Zigbee network data)
+ *   0xFF000  ZBOSS product config     4 KB
+ *   QSPI 0x0 slot 1 (update image)  916 KB
+ */
+
+#include <zephyr/dt-bindings/gpio/nordic-nrf-gpio.h>
+
+/ {
+	chosen {
+		zephyr,code-partition = &slot0_partition;
+		ncs,zigbee-timer = &timer2;
+	};
+
+	lights {
+		compatible = "gpio-leds";
+
+		/* D3 = P0.29 -> 1 kOhm resistor -> BC547B base. High drive (H0H1). */
+		lights_out: lights_out {
+			gpios = <&gpio0 29 (GPIO_ACTIVE_HIGH | NRF_GPIO_DRIVE_H0H1)>;
+			label = "Lights";
+		};
+	};
+
+	buttons {
+		compatible = "gpio-keys";
+
+		/* Optional button D1 = P0.03 -> GND. Held at power-up = Zigbee factory reset. */
+		reset_btn: reset_btn {
+			gpios = <&gpio0 3 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+			label = "Zigbee reset";
+		};
+	};
+
+	aliases {
+		lights = &lights_out;
+		reset-btn = &reset_btn;
+	};
+};
+
+&timer2 {
+	status = "okay";
+};
+
+/* Keep the IMU powered off permanently - otherwise it drains the battery. */
+&{/lsm6ds3tr-c-en} {
+	/delete-property/ regulator-boot-on;
+};
+
+&lsm6ds3tr_c {
+	status = "disabled";
+};
+
+&i2c0 {
+	status = "disabled";
+};
+
+/* ---------- New memory layout ---------- */
+/delete-node/ &reserved_partition_0;
+/delete-node/ &code_partition;
+/delete-node/ &storage_partition;
+/delete-node/ &boot_partition;
+
+&flash0 {
+	partitions {
+		boot_partition: partition@0 {
+			compatible = "zephyr,mapped-partition";
+			label = "mcuboot";
+			reg = <0x0 DT_SIZE_K(64)>;
+		};
+
+		slot0_partition: partition@10000 {
+			compatible = "zephyr,mapped-partition";
+			label = "image-0";
+			reg = <0x10000 DT_SIZE_K(916)>;
+		};
+
+		storage_partition: partition@f5000 {
+			compatible = "zephyr,mapped-partition";
+			label = "storage";
+			reg = <0xf5000 DT_SIZE_K(8)>;
+		};
+
+		zboss_nvram: partition@f7000 {
+			compatible = "zephyr,mapped-partition";
+			label = "zboss-nvram";
+			reg = <0xf7000 DT_SIZE_K(32)>;
+		};
+
+		zboss_product_config: partition@ff000 {
+			compatible = "zephyr,mapped-partition";
+			label = "zboss-product-config";
+			reg = <0xff000 DT_SIZE_K(4)>;
+		};
+	};
+};
+
+&p25q16h {
+	partitions {
+		compatible = "fixed-partitions";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		slot1_partition: partition@0 {
+			label = "image-1";
+			reg = <0x00000000 DT_SIZE_K(916)>;
+		};
+	};
+};

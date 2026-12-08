@@ -1,0 +1,14 @@
+config MPSL_THREAD_COOP_PRIO
+	default 8
+
+menu "Zephyr Kernel"
+source "Kconfig.zephyr"
+endmenu
+
+config XMAS_POLL_INTERVAL_MS
+	int "Parent poll interval (ms)"
+	default 1000
+	help
+	  How often the sleepy end device wakes up and polls its parent
+	  for pending commands. A higher value lowers power consumption
+	  but increases the reaction delay.
