@@ -11,9 +11,9 @@
 #include <zephyr/device.h>
 #include <zephyr/drivers/adc.h>
 #include <zephyr/drivers/gpio.h>
+#include <zephyr/logging/log.h>
 #include <zephyr/sys/reboot.h>
 #include <zephyr/dfu/mcuboot.h>
-#include <ram_pwrdn.h>
 
 #include <zboss_api.h>
 #include <zboss_api_addons.h>
@@ -34,6 +34,8 @@
 #define XMAS_MANUF_NAME            "DIY"
 #define XMAS_MODEL_ID              "XmasLights"
 #define XMAS_DATE_CODE             "20261208"
+
+LOG_MODULE_REGISTER(app, LOG_LEVEL_INF);
 
 #if XMAS_ENDPOINT == CONFIG_ZIGBEE_FOTA_ENDPOINT
 #error "The lights endpoint and the OTA endpoint must be different."
@@ -160,7 +162,9 @@ static zb_zcl_cluster_desc_t xmas_clusters[] = {
 			    ZB_ZCL_MANUF_CODE_INVALID),
 };
 
-ZB_DECLARE_SIMPLE_DESC(XMAS_IN_CLUSTER_NUM, XMAS_OUT_CLUSTER_NUM);
+/* Extra macro level so XMAS_*_CLUSTER_NUM expand before ZBOSS pastes them with ##. */
+#define XMAS_DECLARE_SIMPLE_DESC(in_num, out_num) ZB_DECLARE_SIMPLE_DESC(in_num, out_num)
+XMAS_DECLARE_SIMPLE_DESC(XMAS_IN_CLUSTER_NUM, XMAS_OUT_CLUSTER_NUM);
 ZB_AF_SIMPLE_DESC_TYPE(XMAS_IN_CLUSTER_NUM, XMAS_OUT_CLUSTER_NUM) simple_desc_xmas_ep = {
 	XMAS_ENDPOINT,
 	ZB_AF_HA_PROFILE_ID,
@@ -274,6 +278,21 @@ static uint8_t battery_percent(int32_t mv)
 	return 0;
 }
 
+static bool adc_ready;
+
+static int adc_init(void)
+{
+	int err;
+
+	if (!adc_is_ready_dt(&vdd_adc)) {
+		return -ENODEV;
+	}
+
+	err = adc_channel_setup_dt(&vdd_adc);
+	adc_ready = (err == 0);
+	return err;
+}
+
 static int battery_read_mv(int32_t *mv)
 {
 	int16_t sample;
@@ -283,6 +302,14 @@ static int battery_read_mv(int32_t *mv)
 		.buffer_size = sizeof(sample),
 	};
 	int err;
+
+	/* Retry the channel setup if it failed at startup. */
+	if (!adc_ready) {
+		err = adc_init();
+		if (err) {
+			return err;
+		}
+	}
 
 	adc_sequence_init_dt(&vdd_adc, &sequence);
 
@@ -300,7 +327,7 @@ static int battery_read_mv(int32_t *mv)
 }
 
 /* Runs in the ZBOSS thread (scheduled with ZB_SCHEDULE_APP_ALARM). */
-static void battery_measure_cb(zb_uint8_t param)
+static void battery_measure_cb(zb_cb_param_t param)
 {
 	int32_t mv;
 
@@ -388,10 +415,6 @@ static void ota_evt_handler(const struct zigbee_fota_evt *evt)
 		break;
 
 	case ZIGBEE_FOTA_EVT_FINISHED:
-		/* Power up all RAM for MCUboot and reboot. */
-		if (IS_ENABLED(CONFIG_RAM_POWER_DOWN_LIBRARY)) {
-			power_up_unused_ram();
-		}
 		sys_reboot(SYS_REBOOT_COLD);
 		break;
 
@@ -449,6 +472,8 @@ void zboss_signal_handler(zb_cb_param_t param)
 	case ZB_BDB_SIGNAL_DEVICE_FIRST_START:
 	case ZB_BDB_SIGNAL_DEVICE_REBOOT:
 	case ZB_BDB_SIGNAL_STEERING:
+	/* A rejoin that succeeds after a failed first attempt ends here. */
+	case ZB_BDB_SIGNAL_TC_REJOIN_DONE:
 		ZB_ERROR_CHECK(zigbee_default_signal_handler(param));
 		if (status == RET_OK && ZB_JOINED()) {
 			/* How often to poll the parent for commands (reaction delay). */
@@ -480,19 +505,12 @@ static void gpio_init(void)
 	gpio_pin_configure_dt(&reset_btn, GPIO_INPUT);
 }
 
-static void adc_init(void)
-{
-	if (adc_is_ready_dt(&vdd_adc)) {
-		(void)adc_channel_setup_dt(&vdd_adc);
-	}
-}
-
 int main(void)
 {
 	bool factory_reset;
 
 	gpio_init();
-	adc_init();
+	(void)adc_init();
 
 	/* Button D1 held while inserting the batteries = erase network data. */
 	k_msleep(50);
@@ -511,9 +529,12 @@ int main(void)
 	/* Sleepy End Device mode. */
 	zigbee_configure_sleepy_behavior(true);
 
-	if (IS_ENABLED(CONFIG_RAM_POWER_DOWN_LIBRARY)) {
-		power_down_unused_ram();
-	}
+	/*
+	 * Unused RAM is intentionally NOT powered down (ram_pwrdn library).
+	 * The RAM power switches survive soft resets, so MCUboot would crash
+	 * on its stack at the top of RAM after any reboot other than a battery
+	 * pull. Keeping all RAM on costs only ~1.6 uA.
+	 */
 
 	/* Mark the running firmware as good. */
 	confirm_image();
@@ -525,6 +546,13 @@ int main(void)
 	clusters_attr_init();
 
 	zigbee_enable();
+
+	/*
+	 * Start the battery measurement cycle right away, independent of the
+	 * network state. Each successful (re)join restarts it to send a fresh
+	 * value soon after joining.
+	 */
+	battery_start_measurements();
 
 	while (1) {
 		k_sleep(K_FOREVER);
