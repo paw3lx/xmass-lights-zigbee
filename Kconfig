@@ -21,3 +21,23 @@ config XMAS_BATTERY_MEASURE_INTERVAL_MIN
 	  How often the battery voltage is measured and updated in the
 	  Power Configuration cluster. Measurements are skipped while the
 	  lights are on, because the load lowers the voltage.
+
+config XMAS_DIMMING
+	bool "Dim the lights with PWM"
+	default y
+	help
+	  Drive the lights with PWM so that the brightness can be set from
+	  Home Assistant. Disable it for light strings with their own
+	  controller chip (mode button, built-in blinking), which can
+	  flicker or reset when their power is pulsed. With dimming
+	  disabled, any brightness above zero turns the lights fully on.
+
+config XMAS_REJOIN_RETRY_INTERVAL_MIN
+	int "Network rejoin retry interval (minutes)"
+	default 15
+	range 1 1440
+	help
+	  After the Zigbee stack gives up joining or rejoining
+	  (CONFIG_ZIGBEE_DEV_REJOIN_TIMEOUT_MS, about 3 minutes), it waits
+	  for user input. Instead, start a new join attempt this often
+	  for as long as the device is not on a network.
