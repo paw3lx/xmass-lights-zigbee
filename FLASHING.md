@@ -44,15 +44,20 @@ Install the toolchain with `nrfutil sdk-manager`.
 ```bash
 cd zigbee-ws
 git clone https://github.com/paw3lx/xmass-lights-zigbee.git
-west build -b xiao_ble/nrf52840/sense --sysbuild xmass-lights-zigbee -d build-xmas
+west build -b xiao_ble/nrf52840/sense --sysbuild xmass-lights-zigbee -d xmass-lights-zigbee/build
 ```
 
-The build is OK when `build-xmas/` contains:
+In VS Code, *Add build configuration* with board `xiao_ble/nrf52840/sense` and *System build (sysbuild)* produces the same result in the same folder.
+
+The build is OK when `xmass-lights-zigbee/build/` contains:
 
 | File | Used for |
 |---|---|
-| `merged.hex` | first flash over SWD (MCUboot + application) |
+| `mcuboot/zephyr/zephyr.hex` | bootloader, first flash over SWD |
+| `xmass-lights-zigbee/zephyr/zephyr.signed.hex` | signed application, first flash over SWD |
 | `*.zigbee` | OTA updates over Zigbee |
+
+`west flash` writes both `.hex` files, so you do not need to handle them yourself.
 
 ## 3. Turn the Pico into a programmer
 
@@ -90,8 +95,10 @@ You should see `Debugprobe on Pico (CMSIS-DAP)`. Then erase and flash:
 
 ```bash
 pyocd erase --chip -t nrf52840
-west flash -d build-xmas --runner pyocd
+west flash -d xmass-lights-zigbee/build --runner pyocd --dt-flash=n
 ```
+
+`--dt-flash=n` is required with this SDK version. Without it, `west flash` stops with `KeyError: 'CONFIG_FLASH_LOAD_OFFSET'`. The `.hex` files already contain their addresses.
 
 > ⚠️ The erase removes the factory UF2 bootloader (drag-and-drop flashing over USB). That is expected: MCUboot replaces it. See [Restore the factory bootloader](#restore-the-factory-bootloader) if you ever want it back.
 
@@ -100,7 +107,7 @@ The XIAO restarts and starts looking for a Zigbee network. You can now disconnec
 ## 6. Pair with Zigbee2MQTT
 
 1. Copy `z2m/xmas_lights.mjs` to `external_converters/` in the Zigbee2MQTT data directory (usually `/homeassistant/zigbee2mqtt/`), then restart Zigbee2MQTT.
-2. In Zigbee2MQTT, click **Permit join (All)**.
+2. In Zigbee2MQTT, click **Permit join (All)** first, then power up or reset the XIAO. If the device starts before *Permit join* is on, its first attempts fail and it waits longer between retries, so joining can take a few minutes.
 3. Press the reset button on the XIAO.
 4. Watch the LED on the XIAO:
 
@@ -131,9 +138,9 @@ No cables, no programmer. The XIAO can stay inside the decoration.
    ```
 2. Build:
    ```bash
-   west build -d build-xmas
+   west build -d xmass-lights-zigbee/build
    ```
-3. Copy `build-xmas/*.zigbee` to `xmas_lights_ota/` in the Zigbee2MQTT data directory.
+3. Copy `xmass-lights-zigbee/build/*.zigbee` to `xmas_lights_ota/` in the Zigbee2MQTT data directory (the folder with `configuration.yaml` and `external_converters/`).
 4. **First update only:**
    - copy `z2m/xmas_lights_ota_index.json` to the Zigbee2MQTT data directory,
    - add this to the Zigbee2MQTT configuration:
@@ -144,6 +151,7 @@ No cables, no programmer. The XIAO can stay inside the decoration.
 5. Put the new file name into `xmas_lights_ota_index.json`, then restart Zigbee2MQTT.
 6. Open the device → **OTA** tab → *Check for new updates* → **Update**.
 7. Wait 10–30 minutes. The device reboots by itself and runs the new version.
+8. Zigbee2MQTT shows the version as a raw number: `16777216` = 1.0.0, `16777472` = 1.0.1, `16842752` = 1.1.0 (`0xMMmmpp00` in decimal).
 
 If the download is interrupted (for example, the batteries are swapped), it resumes where it stopped.
 
@@ -157,6 +165,8 @@ If the download is interrupted (for example, the batteries are swapped), it resu
 | `No ACK` / cannot connect to target | SWDIO and SWCLK swapped? GND connected? XIAO powered over its USB-C? |
 | Build error in devicetree | Copy the full error message into an issue. |
 | Never blinks green | *Permit join* enabled? Zigbee router in range? |
+| `KeyError: 'CONFIG_FLASH_LOAD_OFFSET'` on `west flash` | Add `--dt-flash=n`. |
+| Battery shows *unknown* right after joining | Normal for up to an hour: reporting is limited to once per hour. In the Zigbee2MQTT device page, *Exposes* → refresh battery to read it now. |
 | OTA not offered | Version in `prj.conf` higher than the installed one? Converter copied? File name in the index correct? |
 
 ## Restore the factory bootloader

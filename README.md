@@ -8,7 +8,7 @@ Battery powered Christmas lights (2×AA) controlled from Home Assistant over Zig
 
 **➡️ Step-by-step flashing guide: [FLASHING.md](FLASHING.md)**
 
-> **Status:** not yet built or tested on hardware. The project is based on the official Nordic samples (Light switch and Light bulb from the Zigbee R23 add-on v2.0) and the Zephyr XIAO BLE board definition.
+> **Status:** built and tested on hardware: flashing over SWD, joining Zigbee2MQTT, on/off control, battery reporting and an OTA update (1.0.0 → 1.0.1) all work. The project is based on the official Nordic samples (Light switch and Light bulb from the Zigbee R23 add-on v2.0) and the Zephyr XIAO BLE board definition.
 
 ---
 
@@ -69,7 +69,8 @@ The battery level is shown in Home Assistant as two sensors: **battery** (%) and
 - **Once per hour, only while the lights are off.** The LED load pulls the voltage down, so a measurement with the lights on would read low. If the lights are on, the measurement is retried every 10 minutes.
 - **Percentage** comes from a 2×AA alkaline discharge curve: 3.0 V = 100 %, 2.0 V = 0 %. Alkaline cells sit around 2.6–2.8 V for most of their life and then drop quickly, so the percentage is approximate. The low-battery warning is reliable.
 - **NiMH rechargeables** (2.4–2.6 V for most of their life) would show misleading percentages. Adjust `battery_curve` in `src/main.c` if you use them.
-- **First value** appears about 5 seconds after joining the network.
+- **First measurement** runs 5 seconds after startup and again after every (re)join.
+- **Reporting:** the converter limits reports to once per hour (and at least every 4 hours), so the first value can take up to an hour to show up. To read it immediately, refresh the battery value on the device page in Zigbee2MQTT.
 
 > After updating a device that was paired with an older firmware, click **Reconfigure** on the device in Zigbee2MQTT, so it sets up reporting for the new battery attributes.
 
@@ -129,15 +130,15 @@ Clone this repository into the workspace, next to `ncs-zigbee`:
 ```bash
 cd zigbee-ws
 git clone https://github.com/paw3lx/xmass-lights-zigbee.git
-west build -b xiao_ble/nrf52840/sense --sysbuild xmass-lights-zigbee -d build-xmas
+west build -b xiao_ble/nrf52840/sense --sysbuild xmass-lights-zigbee -d xmass-lights-zigbee/build
 ```
 
-In VS Code: *Add build configuration*, board `xiao_ble/nrf52840/sense`, with *System build (sysbuild)* enabled.
+In VS Code: *Add build configuration*, board `xiao_ble/nrf52840/sense`, with *System build (sysbuild)* enabled. Leave *Extra CMake arguments* empty. VS Code builds into the same `xmass-lights-zigbee/build/` folder.
 
-Build outputs:
+Build outputs in `xmass-lights-zigbee/build/`:
 
-- `build-xmas/merged.hex`: MCUboot and the application. Flash it **once** over SWD.
-- `build-xmas/*.zigbee`: the OTA update file, e.g. `127F-0141-01000000-xmas-lights.zigbee`.
+- `mcuboot/zephyr/zephyr.hex` and `xmass-lights-zigbee/zephyr/zephyr.signed.hex`: MCUboot and the signed application. `west flash` writes both **once** over SWD. This SDK version does not create a `merged.hex`.
+- `*.zigbee`: the OTA update file, e.g. `127F-0141-01000100-xmas-lights.zigbee`.
 
 ## 3. Make a programmer from a Raspberry Pi Pico (one time)
 
@@ -174,15 +175,17 @@ pyocd list    # should show "Debugprobe on Pico (CMSIS-DAP)"
 pyocd erase --chip -t nrf52840
 
 # Flash MCUboot + application
-west flash -d build-xmas --runner pyocd
+west flash -d xmass-lights-zigbee/build --runner pyocd --dt-flash=n
 ```
 
-With a J-Link, use `west flash -d build-xmas --erase` instead.
+`--dt-flash=n` is required with this SDK version (otherwise: `KeyError: 'CONFIG_FLASH_LOAD_OFFSET'`).
+
+With a J-Link, use `west flash -d xmass-lights-zigbee/build --erase` instead.
 
 ## 5. Pair with Zigbee2MQTT (on USB, no batteries)
 
 1. In Zigbee2MQTT, click **Permit join (All)**.
-2. Reset the XIAO.
+2. Then reset the XIAO. If it starts before *Permit join* is on, it backs off between attempts and joining can take a few minutes.
 3. The device scans all channels and joins the network:
    - **3 green blinks:** joined,
    - **2 red blinks:** failed. It retries automatically, and a reset forces a new attempt.
@@ -209,7 +212,7 @@ The converter gives the device a fixed model name, an on/off switch and the **OT
    ```
    Zigbee2MQTT only offers images with a higher version.
 2. Build as in step 2.
-3. Copy the new `*.zigbee` file to `xmas_lights_ota/` in the Zigbee2MQTT data directory.
+3. Copy the new `*.zigbee` file to `xmas_lights_ota/` in the Zigbee2MQTT data directory (the folder with `configuration.yaml` and `external_converters/`). Tip: keep a copy of the layout in a local `ota/` folder (ignored by git) and copy its contents over.
 4. Copy `z2m/xmas_lights_ota_index.json` to the Zigbee2MQTT data directory and set the file name in it.
 5. In the Zigbee2MQTT configuration (`configuration.yaml` or *Settings → OTA*), add:
    ```yaml
@@ -218,6 +221,7 @@ The converter gives the device a fixed model name, an on/off switch and the **OT
    ```
 6. Restart Zigbee2MQTT, open the device → **OTA** tab → *Check for new updates* → **Update**.
 7. The transfer usually takes 10–30 minutes. The device then reboots and MCUboot installs the new image. An interrupted download resumes where it stopped.
+8. Zigbee2MQTT shows the installed version as a raw number: `16777216` = 1.0.0, `16777472` = 1.0.1, `16842752` = 1.1.0.
 
 The device also checks for new images on its own every 60 minutes.
 
@@ -235,12 +239,14 @@ Hold the button on **D1** (to GND) while inserting the batteries or resetting th
 | Lights pin | `boards/...overlay`: `lights_out` | D3 / P0.29 |
 | Reset button pin | `boards/...overlay`: `reset_btn` | D1 / P0.03 |
 | Model name in Zigbee2MQTT | `src/main.c`: `XMAS_MODEL_ID` (also in the converter) | XmasLights |
-| Firmware version | `prj.conf`: `CONFIG_MCUBOOT_IMGTOOL_SIGN_VERSION` | 1.0.0 |
+| Firmware version | `prj.conf`: `CONFIG_MCUBOOT_IMGTOOL_SIGN_VERSION` | 1.0.1 |
 
 ## Troubleshooting
 
 - **Does not join:** make sure *Permit join* is enabled and that a mains-powered Zigbee router is in range. A sleepy end device needs a parent nearby.
 - **High standby current:** measure it in the battery lead. Expect ~15–25 µA. Hundreds of µA usually means the IMU is still powered, or the device is out of the network and keeps scanning.
+- **`west flash` fails with `KeyError: 'CONFIG_FLASH_LOAD_OFFSET'`:** add `--dt-flash=n`.
+- **Unused RAM is not powered down on purpose.** The RAM power switches survive soft resets, so MCUboot would crash on reboot with part of its RAM off. Keeping it on costs about 1.6 µA.
 - **OTA does not start:** check that the new image has a higher version, that the converter has `ota: true`, and that the path in the index file is relative to the Zigbee2MQTT data directory.
 
 ## Ideas

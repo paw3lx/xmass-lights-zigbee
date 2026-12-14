@@ -2,7 +2,8 @@
  * Battery powered Christmas lights - Zigbee Sleepy End Device with OTA.
  * Board: Seeed XIAO nRF52840 Sense, nRF Connect SDK + Zigbee R23 add-on.
  *
- * The On/Off cluster (server) drives pin D3 (P0.29) -> BC547B -> lights.
+ * The On/Off and Level Control clusters (server) drive pin D3 (P0.29) with
+ * PWM -> BC547B -> lights, so the lights can be dimmed.
  * The Power Configuration cluster reports the battery voltage and level.
  * Firmware updates are delivered over Zigbee OTA (Zigbee2MQTT).
  */
@@ -11,9 +12,10 @@
 #include <zephyr/device.h>
 #include <zephyr/drivers/adc.h>
 #include <zephyr/drivers/gpio.h>
+#include <zephyr/drivers/pwm.h>
+#include <zephyr/logging/log.h>
 #include <zephyr/sys/reboot.h>
 #include <zephyr/dfu/mcuboot.h>
-#include <ram_pwrdn.h>
 
 #include <zboss_api.h>
 #include <zboss_api_addons.h>
@@ -35,13 +37,15 @@
 #define XMAS_MODEL_ID              "XmasLights"
 #define XMAS_DATE_CODE             "20261208"
 
+LOG_MODULE_REGISTER(app, LOG_LEVEL_INF);
+
 #if XMAS_ENDPOINT == CONFIG_ZIGBEE_FOTA_ENDPOINT
 #error "The lights endpoint and the OTA endpoint must be different."
 #endif
 
 /* ---------- Hardware ---------- */
 
-static const struct gpio_dt_spec lights = GPIO_DT_SPEC_GET(DT_ALIAS(lights), gpios);
+static const struct pwm_dt_spec lights = PWM_DT_SPEC_GET(DT_ALIAS(lights));
 static const struct gpio_dt_spec reset_btn = GPIO_DT_SPEC_GET(DT_ALIAS(reset_btn), gpios);
 static const struct gpio_dt_spec led_green = GPIO_DT_SPEC_GET(DT_ALIAS(led1), gpios);
 static const struct gpio_dt_spec led_red = GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios);
@@ -64,6 +68,7 @@ struct xmas_ctx {
 	zb_zcl_groups_attrs_t groups_attr;
 	zb_zcl_scenes_attrs_t scenes_attr;
 	zb_zcl_on_off_attrs_t on_off_attr;
+	zb_zcl_level_control_attrs_t level_attr;
 	struct battery_attrs battery_attr;
 };
 
@@ -92,6 +97,10 @@ ZB_ZCL_DECLARE_SCENES_ATTRIB_LIST(scenes_attr_list,
 
 ZB_ZCL_DECLARE_ON_OFF_ATTRIB_LIST(on_off_attr_list,
 				  &dev_ctx.on_off_attr.on_off);
+
+ZB_ZCL_DECLARE_LEVEL_CONTROL_ATTRIB_LIST(level_attr_list,
+					 &dev_ctx.level_attr.current_level,
+					 &dev_ctx.level_attr.remaining_time);
 
 /*
  * Power Configuration (battery) attributes. Declared by hand, because the
@@ -128,10 +137,13 @@ ZB_ZCL_START_DECLARE_ATTRIB_LIST_CLUSTER_REVISION(power_config_attr_list, ZB_ZCL
 	},
 ZB_ZCL_FINISH_DECLARE_ATTRIB_LIST;
 
-/* On/Off Output device (0x0002) clusters + Power Configuration. */
-#define XMAS_IN_CLUSTER_NUM        6
+/* Dimmable Light device (0x0101) clusters + Power Configuration. */
+#define XMAS_IN_CLUSTER_NUM        7
 #define XMAS_OUT_CLUSTER_NUM       0
-#define XMAS_REPORT_ATTR_COUNT     (ZB_ZCL_ON_OFF_REPORT_ATTR_COUNT + 2)
+#define XMAS_REPORT_ATTR_COUNT     (ZB_ZCL_ON_OFF_REPORT_ATTR_COUNT + \
+				    ZB_ZCL_LEVEL_CONTROL_REPORT_ATTR_COUNT + 2)
+/* Level Control needs one context for running level transitions. */
+#define XMAS_LEVEL_CTRL_CTX_COUNT  1
 
 static zb_zcl_cluster_desc_t xmas_clusters[] = {
 	ZB_ZCL_CLUSTER_DESC(ZB_ZCL_CLUSTER_ID_IDENTIFY,
@@ -145,6 +157,10 @@ static zb_zcl_cluster_desc_t xmas_clusters[] = {
 	ZB_ZCL_CLUSTER_DESC(ZB_ZCL_CLUSTER_ID_ON_OFF,
 			    ZB_ZCL_ARRAY_SIZE(on_off_attr_list, zb_zcl_attr_t),
 			    on_off_attr_list, ZB_ZCL_CLUSTER_SERVER_ROLE,
+			    ZB_ZCL_MANUF_CODE_INVALID),
+	ZB_ZCL_CLUSTER_DESC(ZB_ZCL_CLUSTER_ID_LEVEL_CONTROL,
+			    ZB_ZCL_ARRAY_SIZE(level_attr_list, zb_zcl_attr_t),
+			    level_attr_list, ZB_ZCL_CLUSTER_SERVER_ROLE,
 			    ZB_ZCL_MANUF_CODE_INVALID),
 	ZB_ZCL_CLUSTER_DESC(ZB_ZCL_CLUSTER_ID_GROUPS,
 			    ZB_ZCL_ARRAY_SIZE(groups_attr_list, zb_zcl_attr_t),
@@ -160,12 +176,14 @@ static zb_zcl_cluster_desc_t xmas_clusters[] = {
 			    ZB_ZCL_MANUF_CODE_INVALID),
 };
 
-ZB_DECLARE_SIMPLE_DESC(XMAS_IN_CLUSTER_NUM, XMAS_OUT_CLUSTER_NUM);
+/* Extra macro level so XMAS_*_CLUSTER_NUM expand before ZBOSS pastes them with ##. */
+#define XMAS_DECLARE_SIMPLE_DESC(in_num, out_num) ZB_DECLARE_SIMPLE_DESC(in_num, out_num)
+XMAS_DECLARE_SIMPLE_DESC(XMAS_IN_CLUSTER_NUM, XMAS_OUT_CLUSTER_NUM);
 ZB_AF_SIMPLE_DESC_TYPE(XMAS_IN_CLUSTER_NUM, XMAS_OUT_CLUSTER_NUM) simple_desc_xmas_ep = {
 	XMAS_ENDPOINT,
 	ZB_AF_HA_PROFILE_ID,
-	ZB_HA_ON_OFF_OUTPUT_DEVICE_ID,
-	ZB_HA_DEVICE_VER_ON_OFF_OUTPUT,
+	ZB_HA_DIMMABLE_LIGHT_DEVICE_ID,
+	ZB_HA_DEVICE_VER_DIMMABLE_LIGHT,
 	0,
 	XMAS_IN_CLUSTER_NUM,
 	XMAS_OUT_CLUSTER_NUM,
@@ -173,6 +191,7 @@ ZB_AF_SIMPLE_DESC_TYPE(XMAS_IN_CLUSTER_NUM, XMAS_OUT_CLUSTER_NUM) simple_desc_xm
 		ZB_ZCL_CLUSTER_ID_BASIC,
 		ZB_ZCL_CLUSTER_ID_IDENTIFY,
 		ZB_ZCL_CLUSTER_ID_ON_OFF,
+		ZB_ZCL_CLUSTER_ID_LEVEL_CONTROL,
 		ZB_ZCL_CLUSTER_ID_SCENES,
 		ZB_ZCL_CLUSTER_ID_GROUPS,
 		ZB_ZCL_CLUSTER_ID_POWER_CONFIG,
@@ -180,13 +199,14 @@ ZB_AF_SIMPLE_DESC_TYPE(XMAS_IN_CLUSTER_NUM, XMAS_OUT_CLUSTER_NUM) simple_desc_xm
 };
 
 ZBOSS_DEVICE_DECLARE_REPORTING_CTX(reporting_info_xmas_ep, XMAS_REPORT_ATTR_COUNT);
+ZBOSS_DEVICE_DECLARE_LEVEL_CONTROL_CTX(level_ctrl_ctx_xmas_ep, XMAS_LEVEL_CTRL_CTX_COUNT);
 
 ZB_AF_DECLARE_ENDPOINT_DESC(xmas_ep, XMAS_ENDPOINT, ZB_AF_HA_PROFILE_ID, 0, NULL,
 			    ZB_ZCL_ARRAY_SIZE(xmas_clusters, zb_zcl_cluster_desc_t),
 			    xmas_clusters,
 			    (zb_af_simple_desc_1_1_t *)&simple_desc_xmas_ep,
 			    XMAS_REPORT_ATTR_COUNT, reporting_info_xmas_ep,
-			    0, NULL);
+			    XMAS_LEVEL_CTRL_CTX_COUNT, level_ctrl_ctx_xmas_ep);
 
 /* The OTA endpoint is provided by the Zigbee FOTA library. */
 extern zb_af_endpoint_desc_t zigbee_fota_client_ep;
@@ -221,12 +241,97 @@ static K_WORK_DEFINE(blink_failed_work, blink_failed_work_fn);
 
 /* ---------- Lights ---------- */
 
+/* True while the lights draw current (any brightness above zero). */
 static bool lights_on;
 
-static void lights_set(zb_bool_t on)
+/* Brightness to use when switched on while CurrentLevel is 0. */
+static zb_uint8_t last_on_level = ZB_ZCL_LEVEL_CONTROL_LEVEL_MAX_VALUE;
+
+/*
+ * Drive the lights with a brightness of 0..255.
+ *
+ * LEDs look much brighter than their duty cycle at low levels, so a simple
+ * gamma curve (duty = level^2) makes the Home Assistant slider feel even.
+ * At 0 % and 100 % the PWM driver stops the PWM peripheral and drives the
+ * pin as a plain GPIO, so standby current is unchanged.
+ */
+static void lights_output(zb_uint8_t level)
 {
-	lights_on = (on == ZB_TRUE);
-	gpio_pin_set_dt(&lights, lights_on ? 1 : 0);
+	uint32_t period = lights.period;
+	uint32_t pulse;
+
+	lights_on = (level > 0U);
+
+	if (!IS_ENABLED(CONFIG_XMAS_DIMMING) || level == 0U ||
+	    level == ZB_ZCL_LEVEL_CONTROL_LEVEL_MAX_VALUE) {
+		pulse = lights_on ? period : 0U;
+	} else {
+		pulse = (uint32_t)(((uint64_t)period * level * level) / (255U * 255U));
+		/* Keep the lowest levels visible: at least 0.1 % duty. */
+		pulse = MAX(pulse, period / 1000U);
+	}
+
+	(void)pwm_set_pulse_dt(&lights, pulse);
+}
+
+/* Apply the current On/Off and Level Control state to the output. */
+static void lights_update(zb_bool_t on, zb_uint8_t level)
+{
+	if (!on) {
+		lights_output(0U);
+		return;
+	}
+
+	if (level == 0U) {
+		level = last_on_level;
+	}
+	lights_output(level);
+}
+
+static void on_off_set(zb_bool_t on)
+{
+	dev_ctx.on_off_attr.on_off = on;
+	lights_update(on, dev_ctx.level_attr.current_level);
+}
+
+/* Called for Move to Level and for every step of a level transition. */
+static void level_set(zb_uint8_t level)
+{
+	if (level > 0U) {
+		last_on_level = level;
+	}
+
+	dev_ctx.level_attr.current_level = level;
+	ZB_ZCL_SET_ATTRIBUTE(XMAS_ENDPOINT, ZB_ZCL_CLUSTER_ID_LEVEL_CONTROL,
+			     ZB_ZCL_CLUSTER_SERVER_ROLE,
+			     ZB_ZCL_ATTR_LEVEL_CONTROL_CURRENT_LEVEL_ID,
+			     &dev_ctx.level_attr.current_level, ZB_FALSE);
+
+	/* A level change does not switch the lights on by itself. */
+	lights_update((zb_bool_t)dev_ctx.on_off_attr.on_off, level);
+}
+
+/* ---------- Network rejoin retry ---------- */
+
+#define REJOIN_RETRY_INTERVAL_MS  (CONFIG_XMAS_REJOIN_RETRY_INTERVAL_MIN * 60U * 1000U)
+
+/*
+ * The Zigbee app utils give up joining/rejoining after
+ * CONFIG_ZIGBEE_DEV_REJOIN_TIMEOUT_MS and then wait for user input (normally a
+ * button press). Act as that user input periodically, so the device keeps
+ * trying on its own. user_input_indicate() does nothing while a rejoin round
+ * is still running or the device is on a network.
+ */
+static void rejoin_retry_cb(zb_cb_param_t param)
+{
+	ARG_UNUSED(param);
+
+	if (!ZB_JOINED()) {
+		user_input_indicate();
+	}
+
+	ZB_SCHEDULE_APP_ALARM(rejoin_retry_cb, 0,
+			      ZB_MILLISECONDS_TO_BEACON_INTERVAL(REJOIN_RETRY_INTERVAL_MS));
 }
 
 /* ---------- Battery ---------- */
@@ -274,6 +379,21 @@ static uint8_t battery_percent(int32_t mv)
 	return 0;
 }
 
+static bool adc_ready;
+
+static int adc_init(void)
+{
+	int err;
+
+	if (!adc_is_ready_dt(&vdd_adc)) {
+		return -ENODEV;
+	}
+
+	err = adc_channel_setup_dt(&vdd_adc);
+	adc_ready = (err == 0);
+	return err;
+}
+
 static int battery_read_mv(int32_t *mv)
 {
 	int16_t sample;
@@ -283,6 +403,14 @@ static int battery_read_mv(int32_t *mv)
 		.buffer_size = sizeof(sample),
 	};
 	int err;
+
+	/* Retry the channel setup if it failed at startup. */
+	if (!adc_ready) {
+		err = adc_init();
+		if (err) {
+			return err;
+		}
+	}
 
 	adc_sequence_init_dt(&vdd_adc, &sequence);
 
@@ -300,7 +428,7 @@ static int battery_read_mv(int32_t *mv)
 }
 
 /* Runs in the ZBOSS thread (scheduled with ZB_SCHEDULE_APP_ALARM). */
-static void battery_measure_cb(zb_uint8_t param)
+static void battery_measure_cb(zb_cb_param_t param)
 {
 	int32_t mv;
 
@@ -364,11 +492,18 @@ static void clusters_attr_init(void)
 	dev_ctx.battery_attr.voltage = 0;
 	dev_ctx.battery_attr.percentage = 0xFF; /* unknown until the first measurement */
 
-	/* Lights are off after inserting the batteries. */
+	/* Lights are off after inserting the batteries, at full brightness when switched on. */
 	dev_ctx.on_off_attr.on_off = (zb_bool_t)ZB_ZCL_ON_OFF_IS_OFF;
 	ZB_ZCL_SET_ATTRIBUTE(XMAS_ENDPOINT, ZB_ZCL_CLUSTER_ID_ON_OFF,
 			     ZB_ZCL_CLUSTER_SERVER_ROLE, ZB_ZCL_ATTR_ON_OFF_ON_OFF_ID,
 			     (zb_uint8_t *)&dev_ctx.on_off_attr.on_off, ZB_FALSE);
+
+	dev_ctx.level_attr.current_level = ZB_ZCL_LEVEL_CONTROL_LEVEL_MAX_VALUE;
+	dev_ctx.level_attr.remaining_time = ZB_ZCL_LEVEL_CONTROL_REMAINING_TIME_DEFAULT_VALUE;
+	ZB_ZCL_SET_ATTRIBUTE(XMAS_ENDPOINT, ZB_ZCL_CLUSTER_ID_LEVEL_CONTROL,
+			     ZB_ZCL_CLUSTER_SERVER_ROLE,
+			     ZB_ZCL_ATTR_LEVEL_CONTROL_CURRENT_LEVEL_ID,
+			     &dev_ctx.level_attr.current_level, ZB_FALSE);
 }
 
 /* ---------- OTA ---------- */
@@ -388,10 +523,6 @@ static void ota_evt_handler(const struct zigbee_fota_evt *evt)
 		break;
 
 	case ZIGBEE_FOTA_EVT_FINISHED:
-		/* Power up all RAM for MCUboot and reboot. */
-		if (IS_ENABLED(CONFIG_RAM_POWER_DOWN_LIBRARY)) {
-			power_up_unused_ram();
-		}
 		sys_reboot(SYS_REBOOT_COLD);
 		break;
 
@@ -419,14 +550,25 @@ static void zcl_device_cb(zb_cb_param_t param)
 		zigbee_fota_zcl_cb(bufid);
 		break;
 
-	case ZB_ZCL_SET_ATTR_VALUE_CB_ID:
-		if (cb_param->cb_param.set_attr_value_param.cluster_id == ZB_ZCL_CLUSTER_ID_ON_OFF &&
-		    cb_param->cb_param.set_attr_value_param.attr_id == ZB_ZCL_ATTR_ON_OFF_ON_OFF_ID) {
-			lights_set((zb_bool_t)cb_param->cb_param.set_attr_value_param.values.data8);
+	case ZB_ZCL_LEVEL_CONTROL_SET_VALUE_CB_ID:
+		level_set(cb_param->cb_param.level_control_set_value_param.new_value);
+		break;
+
+	case ZB_ZCL_SET_ATTR_VALUE_CB_ID: {
+		zb_uint16_t cluster_id = cb_param->cb_param.set_attr_value_param.cluster_id;
+		zb_uint16_t attr_id = cb_param->cb_param.set_attr_value_param.attr_id;
+
+		if (cluster_id == ZB_ZCL_CLUSTER_ID_ON_OFF &&
+		    attr_id == ZB_ZCL_ATTR_ON_OFF_ON_OFF_ID) {
+			on_off_set((zb_bool_t)cb_param->cb_param.set_attr_value_param.values.data8);
+		} else if (cluster_id == ZB_ZCL_CLUSTER_ID_LEVEL_CONTROL &&
+			   attr_id == ZB_ZCL_ATTR_LEVEL_CONTROL_CURRENT_LEVEL_ID) {
+			level_set((zb_uint8_t)cb_param->cb_param.set_attr_value_param.values.data16);
 		} else {
 			cb_param->status = RET_NOT_IMPLEMENTED;
 		}
 		break;
+	}
 
 	default:
 		cb_param->status = RET_NOT_IMPLEMENTED;
@@ -449,6 +591,8 @@ void zboss_signal_handler(zb_cb_param_t param)
 	case ZB_BDB_SIGNAL_DEVICE_FIRST_START:
 	case ZB_BDB_SIGNAL_DEVICE_REBOOT:
 	case ZB_BDB_SIGNAL_STEERING:
+	/* A rejoin that succeeds after a failed first attempt ends here. */
+	case ZB_BDB_SIGNAL_TC_REJOIN_DONE:
 		ZB_ERROR_CHECK(zigbee_default_signal_handler(param));
 		if (status == RET_OK && ZB_JOINED()) {
 			/* How often to poll the parent for commands (reaction delay). */
@@ -474,16 +618,16 @@ void zboss_signal_handler(zb_cb_param_t param)
 
 static void gpio_init(void)
 {
-	gpio_pin_configure_dt(&lights, GPIO_OUTPUT_INACTIVE);
 	gpio_pin_configure_dt(&led_green, GPIO_OUTPUT_INACTIVE);
 	gpio_pin_configure_dt(&led_red, GPIO_OUTPUT_INACTIVE);
 	gpio_pin_configure_dt(&reset_btn, GPIO_INPUT);
 }
 
-static void adc_init(void)
+static void lights_init(void)
 {
-	if (adc_is_ready_dt(&vdd_adc)) {
-		(void)adc_channel_setup_dt(&vdd_adc);
+	/* The 47 kOhm pull-down keeps the lights off if the PWM is not ready. */
+	if (pwm_is_ready_dt(&lights)) {
+		lights_output(0U);
 	}
 }
 
@@ -492,7 +636,8 @@ int main(void)
 	bool factory_reset;
 
 	gpio_init();
-	adc_init();
+	lights_init();
+	(void)adc_init();
 
 	/* Button D1 held while inserting the batteries = erase network data. */
 	k_msleep(50);
@@ -511,9 +656,12 @@ int main(void)
 	/* Sleepy End Device mode. */
 	zigbee_configure_sleepy_behavior(true);
 
-	if (IS_ENABLED(CONFIG_RAM_POWER_DOWN_LIBRARY)) {
-		power_down_unused_ram();
-	}
+	/*
+	 * Unused RAM is intentionally NOT powered down (ram_pwrdn library).
+	 * The RAM power switches survive soft resets, so MCUboot would crash
+	 * on its stack at the top of RAM after any reboot other than a battery
+	 * pull. Keeping all RAM on costs only ~1.6 uA.
+	 */
 
 	/* Mark the running firmware as good. */
 	confirm_image();
@@ -525,6 +673,17 @@ int main(void)
 	clusters_attr_init();
 
 	zigbee_enable();
+
+	/*
+	 * Start the battery measurement cycle right away, independent of the
+	 * network state. Each successful (re)join restarts it to send a fresh
+	 * value soon after joining.
+	 */
+	battery_start_measurements();
+
+	/* Keep trying to join if the stack gives up and waits for user input. */
+	ZB_SCHEDULE_APP_ALARM(rejoin_retry_cb, 0,
+			      ZB_MILLISECONDS_TO_BEACON_INTERVAL(REJOIN_RETRY_INTERVAL_MS));
 
 	while (1) {
 		k_sleep(K_FOREVER);
