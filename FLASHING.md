@@ -117,7 +117,7 @@ The XIAO restarts and starts looking for a Zigbee network. You can now disconnec
    | 2 red blinks | join failed, retries automatically |
    | 5 red blinks at power-up | factory reset (button on D1 held) |
 
-5. The device shows up in Zigbee2MQTT as **DIY XmasLights** and in Home Assistant as an on/off entity with battery and voltage sensors.
+5. The device shows up in Zigbee2MQTT as **DIY XmasLights** and in Home Assistant as a dimmable light (with an effect list from 1.2.0) plus battery and voltage sensors.
 
 ## 7. Move to batteries
 
@@ -134,7 +134,7 @@ No cables, no programmer. The XIAO can stay inside the decoration.
 
 1. Make your changes and **bump the version** in `prj.conf`:
    ```
-   CONFIG_MCUBOOT_IMGTOOL_SIGN_VERSION="1.1.0"
+   CONFIG_MCUBOOT_IMGTOOL_SIGN_VERSION="1.2.0"
    ```
 2. Build:
    ```bash
@@ -151,7 +151,7 @@ No cables, no programmer. The XIAO can stay inside the decoration.
 5. Put the new file name into `xmas_lights_ota_index.json`, then restart Zigbee2MQTT.
 6. Open the device → **OTA** tab → *Check for new updates* → **Update**.
 7. Wait 10–30 minutes. The device reboots by itself and runs the new version.
-8. Zigbee2MQTT shows the version as a raw number: `16777216` = 1.0.0, `16777472` = 1.0.1, `16842752` = 1.1.0 (`0xMMmmpp00` in decimal).
+8. Zigbee2MQTT shows the version as a raw number: `16777216` = 1.0.0, `16777472` = 1.0.1, `16842752` = 1.1.0, `16843008` = 1.1.1, `16908288` = 1.2.0 (`0xMMmmpp00` in decimal).
 
 If the download is interrupted (for example, the batteries are swapped), it resumes where it stopped.
 

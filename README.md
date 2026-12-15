@@ -3,7 +3,7 @@
 Battery powered Christmas lights (2×AA) controlled from Home Assistant over Zigbee, with over-the-air (OTA) firmware updates.
 
 - **Board:** Seeed XIAO nRF52840 Sense
-- **Firmware:** nRF Connect SDK + Zigbee R23 add-on, Sleepy End Device, On/Off cluster, battery reporting, Zigbee OTA via MCUboot
+- **Firmware:** nRF Connect SDK + Zigbee R23 add-on, Sleepy End Device, on/off, dimming and light effects, battery reporting, Zigbee OTA via MCUboot
 - **Home Assistant:** Zigbee2MQTT
 
 **➡️ Step-by-step flashing guide: [FLASHING.md](FLASHING.md)**
@@ -17,6 +17,7 @@ Battery powered Christmas lights (2×AA) controlled from Home Assistant over Zig
 - The XIAO and the lights are both powered directly from the 2×AA batteries.
 - The XIAO switches the negative lead of the lights through a BC547B transistor.
 - The device sleeps most of the time. Every second it wakes up and polls its parent router for pending commands, so the reaction delay is about 1 s.
+- Light effects (from 1.2.0) run on the device itself. Home Assistant only sends which effect to use, so they need no extra radio traffic. See [Light effects](#light-effects).
 - New firmware is downloaded over Zigbee into the external 2 MB QSPI flash. On reboot, MCUboot verifies the image and installs it.
 
 ## Hardware
@@ -60,6 +61,25 @@ Optional: D1 / P0.03 ──[button]── GND   (hold at power-up = factory rese
 | Lights on | depends on the LEDs, typically 20–50 mA |
 
 On standby alone, a pair of AA cells lasts years. In practice, battery life is determined by how long the lights are on.
+
+### Light effects
+
+Pick an effect in the Home Assistant light dialog (*Effect*), or in automations with `light.turn_on` and `effect: "🕯️ Candle"` (the name exactly as shown in the list, emoji included). The whole string changes together, at a fixed speed. The brightness setting is the peak of the effect. After a battery change the device starts with *Solid*.
+
+| Effect | What you see | LED energy vs. Solid* |
+|---|---|---|
+| 💡 Solid | Steady light (default) | 100 % |
+| 🌊 Breathe | Smooth fade between 10 % and 100 % brightness, 5 s per cycle | ~40 % |
+| 🕯️ Candle | Restless flicker with occasional deeper dips, like a flame | ~75 % |
+| ✨ Twinkle | Steady at ~85 % brightness, with a short flash or dip every 1.5–4.5 s | ~75 % |
+| 🌅 Slow glow | Very slow drift between ~55 % and 100 % brightness, 30 s per cycle | ~60 % |
+| ⚡ Blink | 1 s on, 1 s off | 50 % |
+
+\* At the same brightness setting, estimated from the gamma curve.
+
+While an effect runs, the chip wakes up every 20 ms to set the next brightness (Blink: once per second). That adds roughly 5–20 µA, which is small next to the LED current. With the lights off, the effect stops and the standby current is unchanged.
+
+The effect is a custom cluster (`0xFC00`, attribute `0x0000`, enum) defined in the firmware and in the Zigbee2MQTT converter. Effects need `CONFIG_XMAS_DIMMING=y`.
 
 ### Battery monitoring
 
@@ -195,7 +215,7 @@ With a J-Link, use `west flash -d xmass-lights-zigbee/build --erase` instead.
 
 Copy `z2m/xmas_lights.mjs` to the `external_converters/` folder in the Zigbee2MQTT data directory, and restart Zigbee2MQTT. With the Home Assistant app (add-on), the data directory is usually `/homeassistant/zigbee2mqtt/` (`/config/zigbee2mqtt/` on older installs). Create the folder if it does not exist.
 
-The converter gives the device a fixed model name, an on/off switch and the **OTA** tab. Without it, Zigbee2MQTT still generates a switch, but without OTA.
+The converter gives the device a fixed model name, a dimmable light with an effect list, battery sensors and the **OTA** tab. Without it, Zigbee2MQTT still generates a switch, but without OTA. Update the converter in Zigbee2MQTT whenever it changes in this repository (for 1.2.0: the effects), and restart Zigbee2MQTT.
 
 ## 7. Run on batteries
 
@@ -208,7 +228,7 @@ The converter gives the device a fixed model name, an on/off switch and the **OT
 
 1. Change the code and **bump the version** in `prj.conf`:
    ```
-   CONFIG_MCUBOOT_IMGTOOL_SIGN_VERSION="1.1.0"
+   CONFIG_MCUBOOT_IMGTOOL_SIGN_VERSION="1.2.0"
    ```
    Zigbee2MQTT only offers images with a higher version.
 2. Build as in step 2.
@@ -221,7 +241,7 @@ The converter gives the device a fixed model name, an on/off switch and the **OT
    ```
 6. Restart Zigbee2MQTT, open the device → **OTA** tab → *Check for new updates* → **Update**.
 7. The transfer usually takes 10–30 minutes. The device then reboots and MCUboot installs the new image. An interrupted download resumes where it stopped.
-8. Zigbee2MQTT shows the installed version as a raw number: `16777216` = 1.0.0, `16777472` = 1.0.1, `16842752` = 1.1.0.
+8. Zigbee2MQTT shows the installed version as a raw number: `16777216` = 1.0.0, `16777472` = 1.0.1, `16842752` = 1.1.0, `16843008` = 1.1.1, `16908288` = 1.2.0.
 
 The device also checks for new images on its own every 60 minutes.
 
@@ -239,7 +259,8 @@ Hold the button on **D1** (to GND) while inserting the batteries or resetting th
 | Lights pin | `boards/...overlay`: `lights_out` | D3 / P0.29 |
 | Reset button pin | `boards/...overlay`: `reset_btn` | D1 / P0.03 |
 | Model name in Zigbee2MQTT | `src/main.c`: `XMAS_MODEL_ID` (also in the converter) | XmasLights |
-| Firmware version | `prj.conf`: `CONFIG_MCUBOOT_IMGTOOL_SIGN_VERSION` | 1.0.1 |
+| Firmware version | `prj.conf`: `CONFIG_MCUBOOT_IMGTOOL_SIGN_VERSION` | 1.2.0 |
+| Effect speeds and shapes | `src/main.c`: `BREATHE_*`, `TWINKLE_*` and so on | see [Light effects](#light-effects) |
 
 ## Troubleshooting
 
@@ -251,7 +272,7 @@ Hold the button on **D1** (to GND) while inserting the batteries or resetting th
 
 ## Ideas
 
-- **Dimming:** PWM on D3 with the Level Control cluster. Only for lights without their own mode controller.
+- **Auto-off timer, low-battery protection, soft on/off:** possible without hardware changes.
 
 ## License
 

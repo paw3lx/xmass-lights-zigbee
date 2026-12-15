@@ -3,7 +3,8 @@
  * Board: Seeed XIAO nRF52840 Sense, nRF Connect SDK + Zigbee R23 add-on.
  *
  * The On/Off and Level Control clusters (server) drive pin D3 (P0.29) with
- * PWM -> BC547B -> lights, so the lights can be dimmed.
+ * PWM -> BC547B -> lights, so the lights can be dimmed. A custom cluster
+ * (0xFC00) selects a light effect that runs on the device.
  * The Power Configuration cluster reports the battery voltage and level.
  * Firmware updates are delivered over Zigbee OTA (Zigbee2MQTT).
  */
@@ -35,7 +36,7 @@
 /* Device identification used by Zigbee2MQTT. */
 #define XMAS_MANUF_NAME            "DIY"
 #define XMAS_MODEL_ID              "XmasLights"
-#define XMAS_DATE_CODE             "20261208"
+#define XMAS_DATE_CODE             "20261215"
 
 LOG_MODULE_REGISTER(app, LOG_LEVEL_INF);
 
@@ -70,6 +71,7 @@ struct xmas_ctx {
 	zb_zcl_on_off_attrs_t on_off_attr;
 	zb_zcl_level_control_attrs_t level_attr;
 	struct battery_attrs battery_attr;
+	zb_uint8_t effect;        /* enum xmas_effect */
 };
 
 static struct xmas_ctx dev_ctx;
@@ -137,8 +139,39 @@ ZB_ZCL_START_DECLARE_ATTRIB_LIST_CLUSTER_REVISION(power_config_attr_list, ZB_ZCL
 	},
 ZB_ZCL_FINISH_DECLARE_ATTRIB_LIST;
 
-/* Dimmable Light device (0x0101) clusters + Power Configuration. */
-#define XMAS_IN_CLUSTER_NUM        7
+/*
+ * Light effects cluster (custom). Cluster ID from the manufacturer-specific
+ * range, used without a manufacturer code; the Zigbee2MQTT converter defines
+ * the same cluster. One writable attribute selects the effect.
+ */
+#define XMAS_CLUSTER_ID_EFFECTS                  0xFC00U
+#define XMAS_CLUSTER_ID_EFFECTS_SERVER_ROLE_INIT (zb_zcl_cluster_init_t)NULL
+#define XMAS_CLUSTER_ID_EFFECTS_CLIENT_ROLE_INIT (zb_zcl_cluster_init_t)NULL
+#define XMAS_ATTR_EFFECT_ID                      0x0000U
+
+/* Values of the effect attribute. Keep in sync with z2m/xmas_lights.mjs. */
+enum xmas_effect {
+	XMAS_EFFECT_SOLID = 0,
+	XMAS_EFFECT_BREATHE = 1,
+	XMAS_EFFECT_CANDLE = 2,
+	XMAS_EFFECT_TWINKLE = 3,
+	XMAS_EFFECT_SLOW_GLOW = 4,
+	XMAS_EFFECT_BLINK = 5,
+	XMAS_EFFECT_COUNT
+};
+
+ZB_ZCL_START_DECLARE_ATTRIB_LIST(effects_attr_list)
+	{
+		XMAS_ATTR_EFFECT_ID,
+		ZB_ZCL_ATTR_TYPE_8BIT_ENUM,
+		ZB_ZCL_ATTR_ACCESS_READ_WRITE,
+		(ZB_ZCL_NON_MANUFACTURER_SPECIFIC),
+		(void *)&dev_ctx.effect
+	},
+ZB_ZCL_FINISH_DECLARE_ATTRIB_LIST;
+
+/* Dimmable Light device (0x0101) clusters + Power Configuration + effects. */
+#define XMAS_IN_CLUSTER_NUM        8
 #define XMAS_OUT_CLUSTER_NUM       0
 #define XMAS_REPORT_ATTR_COUNT     (ZB_ZCL_ON_OFF_REPORT_ATTR_COUNT + \
 				    ZB_ZCL_LEVEL_CONTROL_REPORT_ATTR_COUNT + 2)
@@ -174,6 +207,10 @@ static zb_zcl_cluster_desc_t xmas_clusters[] = {
 			    ZB_ZCL_ARRAY_SIZE(power_config_attr_list, zb_zcl_attr_t),
 			    power_config_attr_list, ZB_ZCL_CLUSTER_SERVER_ROLE,
 			    ZB_ZCL_MANUF_CODE_INVALID),
+	ZB_ZCL_CLUSTER_DESC(XMAS_CLUSTER_ID_EFFECTS,
+			    ZB_ZCL_ARRAY_SIZE(effects_attr_list, zb_zcl_attr_t),
+			    effects_attr_list, ZB_ZCL_CLUSTER_SERVER_ROLE,
+			    ZB_ZCL_MANUF_CODE_INVALID),
 };
 
 /* Extra macro level so XMAS_*_CLUSTER_NUM expand before ZBOSS pastes them with ##. */
@@ -195,6 +232,7 @@ ZB_AF_SIMPLE_DESC_TYPE(XMAS_IN_CLUSTER_NUM, XMAS_OUT_CLUSTER_NUM) simple_desc_xm
 		ZB_ZCL_CLUSTER_ID_SCENES,
 		ZB_ZCL_CLUSTER_ID_GROUPS,
 		ZB_ZCL_CLUSTER_ID_POWER_CONFIG,
+		XMAS_CLUSTER_ID_EFFECTS,
 	}
 };
 
@@ -241,32 +279,36 @@ static K_WORK_DEFINE(blink_failed_work, blink_failed_work_fn);
 
 /* ---------- Lights ---------- */
 
-/* True while the lights draw current (any brightness above zero). */
+/* True while the lights are switched on (any brightness above zero). */
 static bool lights_on;
 
 /* Brightness to use when switched on while CurrentLevel is 0. */
 static zb_uint8_t last_on_level = ZB_ZCL_LEVEL_CONTROL_LEVEL_MAX_VALUE;
 
+/* Effects scale the brightness by 0..EFFECT_SCALE_MAX (1/1000 steps). */
+#define EFFECT_SCALE_MAX           1000U
+
 /*
- * Drive the lights with a brightness of 0..255.
+ * Drive the lights with a brightness of 0..255, scaled by an effect
+ * (EFFECT_SCALE_MAX = the full brightness).
  *
  * LEDs look much brighter than their duty cycle at low levels, so a simple
- * gamma curve (duty = level^2) makes the Home Assistant slider feel even.
+ * gamma curve (duty = brightness^2) makes the Home Assistant slider feel
+ * even and the effects fade smoothly.
  * At 0 % and 100 % the PWM driver stops the PWM peripheral and drives the
  * pin as a plain GPIO, so standby current is unchanged.
  */
-static void lights_output(zb_uint8_t level)
+static void lights_output(zb_uint8_t level, uint32_t scale)
 {
+	const uint64_t b_max = (uint64_t)ZB_ZCL_LEVEL_CONTROL_LEVEL_MAX_VALUE * EFFECT_SCALE_MAX;
+	uint64_t b = (uint64_t)level * MIN(scale, EFFECT_SCALE_MAX);
 	uint32_t period = lights.period;
 	uint32_t pulse;
 
-	lights_on = (level > 0U);
-
-	if (!IS_ENABLED(CONFIG_XMAS_DIMMING) || level == 0U ||
-	    level == ZB_ZCL_LEVEL_CONTROL_LEVEL_MAX_VALUE) {
-		pulse = lights_on ? period : 0U;
+	if (!IS_ENABLED(CONFIG_XMAS_DIMMING) || b == 0U || b >= b_max) {
+		pulse = (b > 0U) ? period : 0U;
 	} else {
-		pulse = (uint32_t)(((uint64_t)period * level * level) / (255U * 255U));
+		pulse = (uint32_t)((period * b * b) / (b_max * b_max));
 		/* Keep the lowest levels visible: at least 0.1 % duty. */
 		pulse = MAX(pulse, period / 1000U);
 	}
@@ -274,18 +316,233 @@ static void lights_output(zb_uint8_t level)
 	(void)pwm_set_pulse_dt(&lights, pulse);
 }
 
-/* Apply the current On/Off and Level Control state to the output. */
-static void lights_update(zb_bool_t on, zb_uint8_t level)
+/* ---------- Light effects ---------- */
+
+/*
+ * The effects run on the device: a delayed work item on the system work queue
+ * changes the brightness every EFFECT_TICK_MS while the lights are on and an
+ * effect other than Solid is selected. The selected brightness is the peak.
+ * The work item stops as soon as the lights are switched off or Solid is
+ * selected, so standby current is unchanged.
+ */
+#define EFFECT_TICK_MS             20U
+
+#define BREATHE_PERIOD_MS          5000U
+#define BREATHE_MIN                100U    /* 10 % of the selected brightness */
+
+#define SLOW_GLOW_PERIOD_MS        30000U
+#define SLOW_GLOW_MIN              550U    /* ~30 % of the power at the peak */
+
+#define BLINK_HALF_PERIOD_MS       1000U   /* 1 s on, 1 s off */
+
+#define TWINKLE_BASE               850U
+#define TWINKLE_DIP                350U
+#define TWINKLE_FLASH_MS           80U
+#define TWINKLE_DIP_MS             400U
+#define TWINKLE_GAP_MIN_MS         1500U
+#define TWINKLE_GAP_MAX_MS         4500U
+
+static struct k_work_delayable effect_work;
+
+/*
+ * Effect state. Written by the Zigbee thread only while the work item is
+ * cancelled (k_work_cancel_delayable_sync), afterwards used by the work item.
+ * effect_level is also updated while an effect runs, for brightness changes.
+ */
+static volatile zb_uint8_t effect_level;   /* peak brightness, 0 = not running */
+static zb_uint8_t effect_running;           /* enum xmas_effect */
+static uint32_t effect_start_ms;
+
+static struct {
+	uint32_t value;
+	uint32_t target;
+	uint8_t hold;
+} candle;
+
+static struct {
+	uint32_t event_ms;       /* time (since the effect start) of the next/last event */
+	bool flash;              /* last event: true = flash, false = dip */
+} twinkle;
+
+/* Small pseudo random generator (xorshift32); the effects do not need more. */
+static uint32_t rng_state = 2463534242U;
+
+static uint32_t rand_range(uint32_t lo, uint32_t hi)
 {
-	if (!on) {
-		lights_output(0U);
+	rng_state ^= rng_state << 13;
+	rng_state ^= rng_state >> 17;
+	rng_state ^= rng_state << 5;
+	return lo + rng_state % (hi - lo + 1U);
+}
+
+/*
+ * Smooth wave between 0 and EFFECT_SCALE_MAX, starting at the peak:
+ * a triangle wave shaped with smoothstep, close to a cosine.
+ */
+static uint32_t wave(uint32_t t_ms, uint32_t period_ms)
+{
+	uint32_t half = period_ms / 2U;
+	uint32_t phase = t_ms % period_ms;
+	uint64_t u;
+
+	/* Distance from the peak: 0 at the start, half in the middle. */
+	u = (phase < half) ? half - phase : phase - half;
+	u = u * EFFECT_SCALE_MAX / half;
+
+	return (uint32_t)((3U * u * u * EFFECT_SCALE_MAX - 2U * u * u * u) /
+			  ((uint64_t)EFFECT_SCALE_MAX * EFFECT_SCALE_MAX));
+}
+
+static uint32_t candle_step(void)
+{
+	if (candle.hold == 0U) {
+		/* A new flame position every 40..120 ms, sometimes a deeper dip. */
+		candle.target = (rand_range(0U, 19U) == 0U) ? rand_range(450U, 650U)
+							     : rand_range(720U, 1000U);
+		candle.hold = (uint8_t)rand_range(2U, 6U);
+	} else {
+		candle.hold--;
+	}
+
+	/* Move half way to the target each tick, so the flicker is not jumpy. */
+	if (candle.target > candle.value) {
+		candle.value += (candle.target - candle.value + 1U) / 2U;
+	} else {
+		candle.value -= (candle.value - candle.target + 1U) / 2U;
+	}
+
+	return candle.value;
+}
+
+static uint32_t twinkle_step(uint32_t t)
+{
+	uint32_t since;
+
+	if (t < twinkle.event_ms) {
+		return TWINKLE_BASE;
+	}
+
+	since = t - twinkle.event_ms;
+
+	if (twinkle.flash && since < TWINKLE_FLASH_MS) {
+		return EFFECT_SCALE_MAX;
+	}
+	if (!twinkle.flash && since < TWINKLE_DIP_MS) {
+		/* Drop at once, then recover to the base level. */
+		return TWINKLE_DIP + (TWINKLE_BASE - TWINKLE_DIP) * since / TWINKLE_DIP_MS;
+	}
+
+	/* Event over: plan the next one. */
+	twinkle.event_ms = t + rand_range(TWINKLE_GAP_MIN_MS, TWINKLE_GAP_MAX_MS);
+	twinkle.flash = (rand_range(0U, 1U) == 0U);
+	return TWINKLE_BASE;
+}
+
+static void effect_work_fn(struct k_work *work)
+{
+	zb_uint8_t level = effect_level;
+	uint32_t t = k_uptime_get_32() - effect_start_ms;
+	uint32_t delay_ms = EFFECT_TICK_MS;
+	uint32_t scale;
+
+	ARG_UNUSED(work);
+
+	if (level == 0U) {
 		return;
 	}
 
-	if (level == 0U) {
+	switch (effect_running) {
+	case XMAS_EFFECT_BREATHE:
+		scale = BREATHE_MIN + (EFFECT_SCALE_MAX - BREATHE_MIN) *
+			wave(t, BREATHE_PERIOD_MS) / EFFECT_SCALE_MAX;
+		break;
+
+	case XMAS_EFFECT_CANDLE:
+		scale = candle_step();
+		break;
+
+	case XMAS_EFFECT_TWINKLE:
+		scale = twinkle_step(t);
+		break;
+
+	case XMAS_EFFECT_SLOW_GLOW:
+		scale = SLOW_GLOW_MIN + (EFFECT_SCALE_MAX - SLOW_GLOW_MIN) *
+			wave(t, SLOW_GLOW_PERIOD_MS) / EFFECT_SCALE_MAX;
+		break;
+
+	case XMAS_EFFECT_BLINK:
+		/* Wake up only when the output changes. */
+		scale = ((t / BLINK_HALF_PERIOD_MS) % 2U == 0U) ? EFFECT_SCALE_MAX : 0U;
+		delay_ms = BLINK_HALF_PERIOD_MS - (t % BLINK_HALF_PERIOD_MS);
+		break;
+
+	default:
+		scale = EFFECT_SCALE_MAX;
+		break;
+	}
+
+	lights_output(level, scale);
+	(void)k_work_schedule(&effect_work, K_MSEC(delay_ms));
+}
+
+static void effect_stop(void)
+{
+	struct k_work_sync sync;
+
+	(void)k_work_cancel_delayable_sync(&effect_work, &sync);
+	effect_level = 0U;
+}
+
+static void effect_start(zb_uint8_t effect, zb_uint8_t level)
+{
+	effect_stop();
+
+	effect_running = effect;
+	effect_start_ms = k_uptime_get_32();
+	rng_state ^= k_cycle_get_32() | 1U;
+
+	candle.value = EFFECT_SCALE_MAX;
+	candle.target = EFFECT_SCALE_MAX;
+	candle.hold = 0U;
+	twinkle.event_ms = rand_range(TWINKLE_GAP_MIN_MS, TWINKLE_GAP_MAX_MS);
+	twinkle.flash = false;
+
+	effect_level = level;
+	(void)k_work_reschedule(&effect_work, K_NO_WAIT);
+}
+
+/* Apply the current On/Off, Level Control and effect state to the output. */
+static void lights_update(zb_bool_t on, zb_uint8_t level)
+{
+	zb_uint8_t effect = dev_ctx.effect;
+
+	if (!on) {
+		level = 0U;
+	} else if (level == 0U) {
 		level = last_on_level;
 	}
-	lights_output(level);
+
+	lights_on = (level > 0U);
+
+	if (!lights_on || effect == XMAS_EFFECT_SOLID || effect >= XMAS_EFFECT_COUNT) {
+		effect_stop();
+		lights_output(level, EFFECT_SCALE_MAX);
+		return;
+	}
+
+	if (effect_level == 0U || effect_running != effect) {
+		effect_start(effect, level);
+	} else {
+		/* Brightness change while the effect runs: show it right away. */
+		effect_level = level;
+		(void)k_work_reschedule(&effect_work, K_NO_WAIT);
+	}
+}
+
+static void effect_set(zb_uint8_t effect)
+{
+	dev_ctx.effect = effect;
+	lights_update((zb_bool_t)dev_ctx.on_off_attr.on_off, dev_ctx.level_attr.current_level);
 }
 
 static void on_off_set(zb_bool_t on)
@@ -504,6 +761,9 @@ static void clusters_attr_init(void)
 			     ZB_ZCL_CLUSTER_SERVER_ROLE,
 			     ZB_ZCL_ATTR_LEVEL_CONTROL_CURRENT_LEVEL_ID,
 			     &dev_ctx.level_attr.current_level, ZB_FALSE);
+
+	/* No effect after inserting the batteries (the last one is not remembered). */
+	dev_ctx.effect = XMAS_EFFECT_SOLID;
 }
 
 /* ---------- OTA ---------- */
@@ -564,6 +824,16 @@ static void zcl_device_cb(zb_cb_param_t param)
 		} else if (cluster_id == ZB_ZCL_CLUSTER_ID_LEVEL_CONTROL &&
 			   attr_id == ZB_ZCL_ATTR_LEVEL_CONTROL_CURRENT_LEVEL_ID) {
 			level_set((zb_uint8_t)cb_param->cb_param.set_attr_value_param.values.data16);
+		} else if (cluster_id == XMAS_CLUSTER_ID_EFFECTS &&
+			   attr_id == XMAS_ATTR_EFFECT_ID) {
+			/* Called before the stack stores the new value; reject unknown effects. */
+			zb_uint8_t effect = cb_param->cb_param.set_attr_value_param.values.data8;
+
+			if (effect < XMAS_EFFECT_COUNT) {
+				effect_set(effect);
+			} else {
+				cb_param->status = RET_INVALID_PARAMETER;
+			}
 		} else {
 			cb_param->status = RET_NOT_IMPLEMENTED;
 		}
@@ -625,9 +895,11 @@ static void gpio_init(void)
 
 static void lights_init(void)
 {
+	k_work_init_delayable(&effect_work, effect_work_fn);
+
 	/* The 47 kOhm pull-down keeps the lights off if the PWM is not ready. */
 	if (pwm_is_ready_dt(&lights)) {
-		lights_output(0U);
+		lights_output(0U, EFFECT_SCALE_MAX);
 	}
 }
 
